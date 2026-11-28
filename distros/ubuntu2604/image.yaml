@@ -36,6 +36,9 @@ packages:
     - openssh-server
     - build-essential
     - network-manager
+    - wireless-regdb
+    - iw
+    - python3
     - bluetooth
     - bluez
     - bluez-tools
@@ -65,7 +68,8 @@ packages:
 
 files:
 - path: /etc/hostname
-  generator: hostname
+  generator: copy
+  source: /tmp/build-staging/hostname
 
 - path: /etc/hosts
   generator: hosts
@@ -94,6 +98,25 @@ files:
 - path: /etc/systemd/system/grow-rootfs.service
   generator: copy
   source: /tmp/build-staging/grow-rootfs.service
+
+- path: /usr/local/sbin/first-boot-setup
+  generator: copy
+  source: /tmp/build-staging/first-boot-setup
+  mode: "0755"
+
+- path: /usr/local/libexec/ps5-bt-sync
+  generator: copy
+  source: /tmp/build-staging/ps5-bt-sync
+  mode: "0755"
+
+- path: /etc/ps5-bt-sync.conf
+  generator: copy
+  source: /tmp/build-staging/ps5-bt-sync.conf
+  mode: "0600"
+
+- path: /etc/systemd/system/ps5-bt-sync.service
+  generator: copy
+  source: /tmp/build-staging/ps5-bt-sync.service
 
 - path: /opt/debs/
   generator: copy
@@ -137,9 +160,62 @@ actions:
     systemctl enable grow-rootfs.service
     systemctl enable systemd-resolved
     systemctl enable bluetooth.service
+
+    # --- PS5 OS Bluetooth pairing import ---
+    # The loader writes ps5-bt-sync.json to the ESP with the PS5 OS's classic
+    # pairings. This unit merges them into BlueZ's store while bluetoothd is
+    # stopped, so a controller paired in GameOS works in Linux without
+    # re-pairing. WantedBy=bluetooth.service and Before=bluetooth.service put
+    # it in the right order automatically.
+    systemctl enable ps5-bt-sync.service
+
+    # --- Clean first boot: no default user, no default password ---
+    # root stays locked (passwd -l root in post-update). The image ships with
+    # no user account at all; first-boot-setup creates one interactively.
+    #
+    # BOTH consoles work at all times. The getty units are never disabled and
+    # nothing Conflicts with them. While /etc/first-boot-pending exists both
+    # gettys autologin root, and /root/.bash_profile runs the setup script:
+    #   - tty1 / the display: getty@tty1
+    #   - the Titania UART:   serial-getty@ttyTitania0
+    # Set the account up on whichever you prefer. The script clears the flag
+    # and drops the autologin overrides, so both fall back to a normal login
+    # prompt and you can use either one from then on.
+    touch /etc/first-boot-pending
+
+    mkdir -p /etc/systemd/system/getty@tty1.service.d
+    printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin root --noclear %%I $TERM\n' \
+        > /etc/systemd/system/getty@tty1.service.d/first-boot.conf
+
+    mkdir -p /etc/systemd/system/serial-getty@ttyTitania0.service.d
+    printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin root --keep-baud 230400,115200,57600,38400,9600 %%I $TERM\n' \
+        > /etc/systemd/system/serial-getty@ttyTitania0.service.d/first-boot.conf
+
+    printf 'if [ -f /etc/first-boot-pending ]; then\n    exec /usr/local/sbin/first-boot-setup\nfi\n' \
+        > /root/.bash_profile
+    chmod 0644 /root/.bash_profile
+
+    # Both consoles must exist and be enabled. The serial getty is normally
+    # created by a udev/generator rule on the console= argument; enable it
+    # explicitly so it is there even before udev settles.
+    systemctl enable getty@tty1.service
+    systemctl enable serial-getty@ttyTitania0.service
+
     mkdir -p /boot/efi
     # Disable kdump postinst hook — it fails in chroot (can't resolve root device)
     rm -f /etc/kernel/postinst.d/kdump-tools
+
+    # --- PS5 Pro GPU firmware hand-off ---
+    # The loader appends viola_*.bin to the in-memory initramfs at
+    # usr/lib/firmware/amdgpu/. amdgpu is a module and loads from the REAL root
+    # after switch_root, so the blobs have to be copied across before the
+    # initramfs is freed, or amdgpu falls back to Cyan Skillfish (36 CUs
+    # instead of 60). init-bottom runs after the root is mounted and before
+    # switch_root, which is exactly where this belongs.
+    mkdir -p /etc/initramfs-tools/scripts/init-bottom
+    install -m 0755 /tmp/build-staging/ps5-gpu-fw \
+        /etc/initramfs-tools/scripts/init-bottom/ps5-gpu-fw
+
     dpkg -i /opt/debs/*.deb
     rm -rf /opt/debs
     KVER=$(ls -1t /lib/modules | head -1)

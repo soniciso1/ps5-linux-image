@@ -1,0 +1,33 @@
+#!/bin/sh
+# Runs from the initramfs AFTER the real root is mounted, before switch_root.
+#
+# The loader appends the PS5 Pro GPU firmware (viola_*.bin) to the in-memory
+# initramfs at usr/lib/firmware/amdgpu/. amdgpu is a module and loads from the
+# REAL root, long after the initramfs rootfs is freed, so the blobs have to be
+# copied across here or amdgpu falls back to Cyan Skillfish (36 CUs).
+set -e
+
+[ -n "${rootmnt:-}" ] || exit 0
+[ -d "${rootmnt}/lib" ] || exit 0
+
+found=""
+for d in /usr/lib/firmware/amdgpu /lib/firmware/amdgpu; do
+    [ -d "$d" ] || continue
+    for f in "$d"/viola_*.bin; do
+        [ -f "$f" ] || continue
+        found="$found $f"
+    done
+    [ -n "$found" ] && break
+done
+
+[ -n "$found" ] || exit 0
+
+mkdir -p "${rootmnt}/lib/firmware/amdgpu"
+n=0
+for f in $found; do
+    cp -f "$f" "${rootmnt}/lib/firmware/amdgpu/" || exit 0
+    n=$((n + 1))
+done
+
+echo "ps5-gpu-fw: copied $n viola blob(s) into the real root"
+exit 0

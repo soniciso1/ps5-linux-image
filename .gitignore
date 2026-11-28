@@ -7,3 +7,10 @@ build.log
 
 *.swp
 patches.diff
+
+# python
+__pycache__/
+*.pyc
+
+# build output
+_releases/

@@ -11,6 +11,12 @@ IMG_SIZE=12000
 BOOT_PART_SIZE=500
 KERNEL_ONLY=false
 PATCHES_REF="kernel-7.3.3-0f615dc"
+# Optional: use a local patches tree instead of cloning PATCHES_REPO.
+# Set with --patches-dir /path/to/ps5-linux-patches
+PATCHES_LOCAL=""
+# Optional: local ps5-linux-mwifiex checkout (patches for the IW620 driver).
+# Defaults to ../ps5-linux-mwifiex next to this repo when present.
+MWIFIEX_LOCAL=""
 
 MULTI_DISTROS="ubuntu2604 arch cachyos"
 
@@ -39,6 +45,8 @@ while [[ $# -gt 0 ]]; do
         --clean-only) CLEAN=true; CLEAN_EXIT=true; shift ;;
         --kernel-only) KERNEL_ONLY=true;   shift ;;
         --patches-ref) [ -n "$2" ] && PATCHES_REF="$2"; shift 2 ;;
+        --patches-dir) [ -n "$2" ] && PATCHES_LOCAL="$2"; shift 2 ;;
+        --mwifiex-dir) [ -n "$2" ] && MWIFIEX_LOCAL="$2"; shift 2 ;;
         -h|--help)   usage ;;
         *) echo "Unknown option: $1"; usage ;;
     esac
@@ -46,9 +54,33 @@ done
 
 LINUX_REPO="https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"
 LINUX_DEFAULT_DIR="$SCRIPT_DIR/work/linux"
-
 PATCHES_REPO="https://github.com/ps5-linux/ps5-linux-patches.git"
 PATCHES_DIR="$SCRIPT_DIR/work/ps5-linux-patches"
+
+# A local patches tree wins over the clone, for BOTH the cached-kernel and the
+# fresh-clone paths. It must be resolved here, before any stage runs: the
+# kernel build needs it mounted at /ps5-linux-patches because
+# CONFIG_EXTRA_FIRMWARE_DIR points there.
+if [ -n "$PATCHES_LOCAL" ]; then
+    if [ ! -d "$PATCHES_LOCAL" ]; then
+        echo "ERROR: --patches-dir not found: $PATCHES_LOCAL"
+        exit 1
+    fi
+    PATCHES_DIR="$(cd "$PATCHES_LOCAL" && pwd)"
+fi
+
+# Local ps5-linux-mwifiex checkout, mounted into the kernel container so the
+# IW620 driver is patched from exactly the patch set you have here.
+if [ -z "$MWIFIEX_LOCAL" ] && [ -d "$SCRIPT_DIR/../ps5-linux-mwifiex" ]; then
+    MWIFIEX_LOCAL="$SCRIPT_DIR/../ps5-linux-mwifiex"
+fi
+if [ -n "$MWIFIEX_LOCAL" ]; then
+    if [ ! -d "$MWIFIEX_LOCAL" ]; then
+        echo "ERROR: --mwifiex-dir not found: $MWIFIEX_LOCAL"
+        exit 1
+    fi
+    MWIFIEX_LOCAL="$(cd "$MWIFIEX_LOCAL" && pwd)"
+fi
 
 if [ -z "$KERNEL_SRC" ]; then
     KERNEL_SRC="$LINUX_DEFAULT_DIR"
@@ -267,12 +299,19 @@ else
 
 
         mkdir -p "$PATCHES_DIR"
+        if [ -n "$PATCHES_LOCAL" ]; then
+            printf "  \u2022 %-60s\n" "Using local patches: $PATCHES_LOCAL"
+        else
         run_stage "Fetch ps5-linux-patches ($PATCHES_REF)" bash -c '
             cd "'"$PATCHES_DIR"'"
             [ ! -d .git ] && git init && git remote add origin "'"$REPO_URL"'"
             git fetch --depth 1 origin "'"$PATCHES_REF"'" || git fetch origin "'"$PATCHES_REF"'"
             git reset --hard FETCH_HEAD
         '
+        fi
+        if [ -n "$PATCHES_LOCAL" ]; then
+            PATCHES_DIR="$(cd "$PATCHES_LOCAL" && pwd)"
+        fi
         LINUX_TMP_DIR="${LINUX_DEFAULT_DIR}.tmp"
         for dir in "$LINUX_TMP_DIR" "$LINUX_DEFAULT_DIR"; do
             [ -d "$dir" ] && docker run --rm \
@@ -289,6 +328,9 @@ else
             patches=("'"$PATCHES_DIR"'"/*.patch)
             [ ${#patches[@]} -eq 0 ] && { echo "No .patch files found in '"$PATCHES_DIR"'"; exit 1; }
             for p in "${patches[@]}"; do
+                # Windows checkouts deliver CRLF, which makes git apply reject
+                # every hunk. Normalize to LF before applying.
+                sed -i "s/\r$//" "$p"
                 echo "Applying $p"
                 git -C "'"$LINUX_TMP_DIR"'" apply --exclude=Makefile "$p"
             done'
@@ -304,15 +346,46 @@ else
 
     KERNEL_SRC="$(cd "$KERNEL_SRC" && pwd)"
 
+    # --- PS5 Pro fixes, applied for EVERY distro ---
+    # Curated set in $PATCHES_DIR/ps5-pro-fixes: console-specific fixes that are
+    # independent of the distro. Runs on both the fresh-clone and the cached
+    # kernel paths, and is idempotent: a patch already in the tree is skipped.
+    if [ -d "$PATCHES_DIR/ps5-pro-fixes" ]; then
+        run_stage "Apply PS5 Pro fixes" bash -c '
+            set -e; shopt -s nullglob
+            fixes=("'"$PATCHES_DIR"'/ps5-pro-fixes"/*.patch)
+            [ ${#fixes[@]} -eq 0 ] && { echo "no ps5-pro-fixes patches"; exit 0; }
+            for p in "${fixes[@]}"; do
+                sed -i "s/\r$//" "$p"
+                if git -C "'"$KERNEL_SRC"'" apply --check "$p" 2>/dev/null; then
+                    git -C "'"$KERNEL_SRC"'" apply "$p"
+                    echo "applied $(basename "$p")"
+                elif git -C "'"$KERNEL_SRC"'" apply -R --check "$p" 2>/dev/null; then
+                    echo "already applied $(basename "$p")"
+                else
+                    echo "ERROR: $(basename "$p") does not apply cleanly"
+                    exit 1
+                fi
+            done'
+    fi
+
     rm -f "$KERNEL_OUT"/*.deb "$KERNEL_OUT"/*.pkg.tar.zst "$KERNEL_OUT"/*.rpm
 
     run_stage "Build kernel builder image" \
         docker build --platform "$KERNEL_BUILDER_PLATFORM" -t ps5-kernel-builder \
             -f "$SCRIPT_DIR/docker/kernel-builder/Dockerfile" "$SCRIPT_DIR"
 
+    MW_MOUNT=()
+    if [ -n "$MWIFIEX_LOCAL" ]; then
+        MW_MOUNT=(-v "$MWIFIEX_LOCAL":/ps5-linux-mwifiex:ro)
+    fi
+
     run_stage "Compile kernel" \
         docker run --rm --platform "$KERNEL_BUILDER_PLATFORM" --name "$DOCKER_NAME" \
+            -e SKIP_MWIFIEX="${SKIP_MWIFIEX:-0}" \
             -v "$KERNEL_SRC":/src \
+            -v "$PATCHES_DIR":/ps5-linux-patches:ro \
+            "${MW_MOUNT[@]}" \
             -v "$KERNEL_OUT":/out \
             -v "$CCACHE_DIR":/ccache \
             -v "$PATCHES_DIR":/ps5-linux-patches \

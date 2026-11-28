@@ -1,0 +1,166 @@
+#!/bin/bash
+# First-boot account setup for PS5 Linux.
+#
+# The image ships with NO user account and a locked root.
+#
+# Both consoles are live at all times and are treated as ONE setup:
+#   - the display / tty1   (getty@tty1)
+#   - the Titania UART     (serial-getty@ttyTitania0)
+#
+# While /etc/first-boot-pending exists both gettys autologin root and run this
+# script. Only ONE of them performs the setup: the other waits and then hands
+# over to a normal login prompt. There is a single account database
+# (/etc/passwd); "the HDMI user" and "the UART user" are the same account.
+set -e
+
+PENDING=/etc/first-boot-pending
+LOCK=/run/first-boot-setup.lock
+
+# ---------------------------------------------------------------- helpers
+finish() {
+    # Clear the flag first so a getty respawn cannot re-enter this script.
+    rm -f "$PENDING"
+
+    # Drop the autologin overrides. The getty units themselves stay enabled and
+    # untouched, which is what keeps both consoles usable.
+    rm -f /etc/systemd/system/getty@tty1.service.d/first-boot.conf
+    rmdir /etc/systemd/system/getty@tty1.service.d 2>/dev/null || true
+    rm -f /etc/systemd/system/serial-getty@ttyTitania0.service.d/first-boot.conf
+    rmdir /etc/systemd/system/serial-getty@ttyTitania0.service.d 2>/dev/null || true
+
+    # /root/.bash_profile exists only to start this script.
+    rm -f /root/.bash_profile
+
+    systemctl daemon-reload
+
+    # We are running inside one of the gettys; restart both detached.
+    ( setsid /bin/sh -c 'sleep 3
+        systemctl restart getty@tty1.service 2>/dev/null
+        systemctl restart serial-getty@ttyTitania0.service 2>/dev/null' \
+        </dev/null >/dev/null 2>&1 & )
+}
+
+# True when a real login account already exists. Covers the case where the
+# account was created by some other path (a GUI, a manual useradd, a previous
+# run on the other console) so we never ask twice.
+have_user() {
+    awk -F: '$3 >= 1000 && $3 < 65534 { found = 1 } END { exit !found }' \
+        /etc/passwd
+}
+
+abort_if_done() {
+    # Another console finished while we were waiting for input.
+    if [ ! -f "$PENDING" ]; then
+        echo
+        echo "Account setup was completed on another console."
+        echo "This console will return to a login prompt."
+        sleep 1
+        exit 0
+    fi
+}
+
+ask() {
+    # read wrapper: aborts cleanly if setup completed elsewhere mid-prompt
+    local __var="$1" __prompt="$2" __secret="${3:-}"
+    while true; do
+        abort_if_done
+        if [ "$__secret" = "secret" ]; then
+            read -rsp "$__prompt" __val; echo
+        else
+            read -rp "$__prompt" __val
+        fi
+        abort_if_done
+        printf -v "$__var" '%s' "$__val"
+        return 0
+    done
+}
+
+# ---------------------------------------------------------------- entry
+[ -f "$PENDING" ] || exit 0
+
+# Someone already made an account (GUI, other console, manual): just finish up.
+if have_user; then
+    finish
+    exit 0
+fi
+
+# Only one console may run the setup. The other waits here, then hands over.
+exec 9>"$LOCK"
+if ! flock -n 9; then
+    clear 2>/dev/null || true
+    echo "========================================="
+    echo "  Account setup is already running"
+    echo "  on the other console."
+    echo "========================================="
+    echo
+    echo "Finish it there; this console will then show a login prompt."
+    while [ -f "$PENDING" ]; do
+        sleep 1
+    done
+    echo
+    echo "Done. Returning to a login prompt."
+    sleep 2
+    exit 0
+fi
+
+clear 2>/dev/null || true
+echo "========================================="
+echo "  Welcome! Let's set up your account."
+echo "========================================="
+echo "  One account for the whole system."
+echo "  You can do this here or on the other console."
+echo
+
+# --- Username ---
+while true; do
+    ask USERNAME "Username: "
+    if [ -z "$USERNAME" ]; then
+        echo "Username cannot be empty."
+    elif ! [[ "$USERNAME" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+        echo "Invalid username. Use lowercase letters, digits, hyphens, underscores."
+    elif id "$USERNAME" >/dev/null 2>&1; then
+        echo "That user already exists."
+    else
+        break
+    fi
+done
+
+# --- Password ---
+while true; do
+    ask PASSWORD "Password: " secret
+    ask PASSWORD2 "Confirm:  " secret
+    if [ -z "$PASSWORD" ]; then
+        echo "Password cannot be empty."
+    elif [ "$PASSWORD" != "$PASSWORD2" ]; then
+        echo "Passwords do not match. Try again."
+    else
+        break
+    fi
+done
+
+# --- Hostname (optional) ---
+ask HOSTNAME_NEW "Hostname [sonic]: "
+HOSTNAME_NEW=${HOSTNAME_NEW:-sonic}
+
+abort_if_done
+
+echo
+echo "Creating user $USERNAME ..."
+
+useradd -m -s /bin/bash -G adm,cdrom,dip,plugdev,lpadmin,sudo "$USERNAME"
+echo "$USERNAME:$PASSWORD" | chpasswd
+
+# Hostname
+echo "$HOSTNAME_NEW" > /etc/hostname
+hostname "$HOSTNAME_NEW" 2>/dev/null || true
+if grep -q '^127\.0\.1\.1' /etc/hosts; then
+    sed -i "s/^127\.0\.1\.1.*/127.0.1.1\t$HOSTNAME_NEW/" /etc/hosts
+else
+    echo "127.0.1.1	$HOSTNAME_NEW" >> /etc/hosts
+fi
+
+finish
+
+echo
+echo "Done. Log in as $USERNAME on either console."
+sleep 2

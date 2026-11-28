@@ -40,28 +40,71 @@ CC="${CROSS_COMPILE}gcc" HOSTCC=gcc MAKE=make /src/scripts/package/install-extmo
 # pkg.tar.zst}. Without this, users get no wifi until they manually run
 # ps5-linux-mwifiex/install.sh on the target (which needs gcc + headers).
 echo "=== Building NXP IW620 mwifiex driver ==="
+if [ "${SKIP_MWIFIEX:-0}" = "1" ]; then
+    echo "SKIP_MWIFIEX=1 -> building the image WITHOUT onboard wifi"
+    echo "Boot, video and everything else are unaffected. Add wifi later with"
+    echo "ps5-linux-mwifiex/install.sh on the target (needs gcc + headers)."
+else
 MWIFIEX_REPO="${MWIFIEX_REPO:-https://github.com/ps5-linux/ps5-linux-mwifiex.git}"
 MWIFIEX_REF="${MWIFIEX_REF:-main}"
 MWIFIEX_NXP_REPO=https://github.com/nxp-imx/mwifiex.git
 MWIFIEX_NXP_REF=lf-6.18.2_1.0.0
 
-PS5_MW=/tmp/ps5-linux-mwifiex
+# Prefer a host checkout bind-mounted at /ps5-linux-mwifiex (build_image.sh
+# mounts it when --mwifiex-dir is given), so the build uses exactly the patch
+# set you have locally instead of whatever upstream main happens to be.
 NXP_MW=/tmp/nxp-mwifiex
-rm -rf "$PS5_MW" "$NXP_MW"
-git clone "$MWIFIEX_REPO" "$PS5_MW"
-git -C "$PS5_MW" checkout "$MWIFIEX_REF" 2>/dev/null || true
+rm -rf "$NXP_MW"
 git clone --depth 1 --branch "$MWIFIEX_NXP_REF" "$MWIFIEX_NXP_REPO" "$NXP_MW"
-git -C "$NXP_MW" apply "$PS5_MW/ps5-iw620.patch"
-git -C "$NXP_MW" apply "$PS5_MW/ps5-iw620-cmd-timeout-recover.patch"
-git -C "$NXP_MW" apply "$PS5_MW/ps5-iw620-kernel71-compat.patch"
-git -C "$NXP_MW" apply "$PS5_MW/ps5-iw620-kernel72-compat.patch"
-git -C "$NXP_MW" apply "$PS5_MW/ps5-iw620-kernel73-compat.patch"
-git -C "$NXP_MW" apply "$PS5_MW/ps5-iw620-rtnl-bounded-wait.patch"
-git -C "$NXP_MW" apply "$PS5_MW/ps5-iw620-he.patch"
-git -C "$NXP_MW" apply "$PS5_MW/ps5-iw620-tx-min128.patch"
-git -C "$NXP_MW" apply "$PS5_MW/ps5-iw620-tx-priority.patch"
-git -C "$NXP_MW" apply "$PS5_MW/ps5-iw620-fresh-fw.patch"
-git -C "$NXP_MW" apply "$PS5_MW/ps5-iw620-no-tdls.patch"
+
+if [ -d /ps5-linux-mwifiex ]; then
+    PS5_MW=/ps5-linux-mwifiex
+    echo "Using local ps5-linux-mwifiex at $PS5_MW"
+else
+    PS5_MW=/tmp/ps5-linux-mwifiex
+    rm -rf "$PS5_MW"
+    git clone "$MWIFIEX_REPO" "$PS5_MW"
+    git -C "$PS5_MW" checkout "$MWIFIEX_REF" 2>/dev/null || true
+fi
+
+# Windows checkouts deliver CRLF patches, which git apply rejects. Normalize
+# into a scratch dir so the checkout itself is left untouched.
+MWP=/tmp/mw-patches
+rm -rf "$MWP"; mkdir -p "$MWP"
+for p in "$PS5_MW"/*.patch; do
+    [ -f "$p" ] || continue
+    sed 's/\r$//' "$p" > "$MWP/$(basename "$p")"
+done
+echo "normalized $(ls -1 "$MWP" | wc -l) patches to LF"
+
+# Apply the full stack in the order install.sh uses. Every patch is
+# idempotent: skip if already applied, fail loudly if it applies neither way.
+apply_patch() {
+    local p="$MWP/$1"
+    [ -f "$p" ] || { echo "ERROR: missing patch $p"; exit 1; }
+    if git -C "$NXP_MW" apply --check "$p" >/dev/null 2>&1; then
+        echo "  applying $1"
+        git -C "$NXP_MW" apply "$p"
+    elif git -C "$NXP_MW" apply -R --check "$p" >/dev/null 2>&1; then
+        echo "  already applied $1"
+    else
+        echo "ERROR: $1 does not apply cleanly"
+        exit 1
+    fi
+}
+
+apply_patch ps5-iw620.patch
+apply_patch ps5-iw620-cmd-timeout-recover.patch
+# 7.x cfg80211 API: kernel71/72/73 are one stack, generated against each other.
+apply_patch ps5-iw620-kernel71-compat.patch
+apply_patch ps5-iw620-kernel72-compat.patch
+apply_patch ps5-iw620-kernel73-compat.patch
+apply_patch ps5-iw620-rtnl-bounded-wait.patch
+apply_patch ps5-iw620-he.patch
+apply_patch ps5-iw620-tx-min128.patch
+apply_patch ps5-iw620-tx-priority.patch
+apply_patch ps5-iw620-fresh-fw.patch
+apply_patch ps5-iw620-no-tdls.patch
 
 # Build against the kernel source we just built (out-of-tree build needs
 # the in-tree build dir, not just headers; same as install-extmod-build).
@@ -74,18 +117,72 @@ mkdir -p "$EXTRA_DIR"
 install -m 0644 "$NXP_MW/mlan.ko" "$EXTRA_DIR/mlan.ko"
 install -m 0644 "$NXP_MW/moal.ko" "$EXTRA_DIR/moal.ko"
 
-# Modprobe + modules-load.d so the driver auto-loads at boot.
-mkdir -p /out/staging/etc/modprobe.d /out/staging/etc/modules-load.d
-echo moal > /out/staging/etc/modules-load.d/moal
+# Modprobe config so a later `modprobe moal` picks the right options.
+# Options mirror ps5-linux-mwifiex/install.sh (MOAL_OPTIONS) exactly.
+mkdir -p /out/staging/etc/modprobe.d
 cat > /out/staging/etc/modprobe.d/moal.conf <<'MPCONF'
 # PS5 IW620 mwifiex (NXP moal/mlan, built out-of-tree by kernel-builder).
+# Keep in sync with ps5-linux-mwifiex/install.sh MOAL_OPTIONS.
 softdep moal pre: cfg80211 mlan
 options moal fw_name=nxp/pcieuartiw620_combo_v1.bin pcie_int_mode=1 drv_mode=1 cfg80211_wext=4 sta_name=mlan ext_scan=2 auto_fw_reload=0 wifi_reset_config=0 sched_scan=0 ps_mode=2 auto_ds=2 amsdu_disable=1
 # Follow the AP country. The moal defaults ignore it.
 options moal country_ie_ignore=0 beacon_hints=0
 MPCONF
 
-# Rebuild module index so modprobe moal works without depmod -a post-install.
+# Do NOT autoload moal unconditionally.
+#
+# moal/mlan are the NXP IW620 driver -- the BASE PS5 Wi-Fi chip. A PS5 Pro has
+# a MediaTek MT7925 driven by the in-tree mt7925e, and loading moal there only
+# produces "Unpatched return thunk in use" from woal_init_module and taints the
+# kernel for every later bug report.
+#
+# Instead load it only when the IW620 hardware is actually present. This works
+# on any model without needing to identify the console first.
+mkdir -p /out/staging/usr/local/sbin /out/staging/etc/systemd/system
+cat > /out/staging/usr/local/sbin/ps5-load-iw620 <<'HELPER'
+#!/bin/sh
+# Load the NXP IW620 driver only if the chip is on this machine.
+#
+# moal's woal_init_module() trips "Unpatched return thunk in use" during module
+# init, before it ever looks for hardware, so a failed probe is NOT harmless:
+# it taints the kernel on every boot. Only modprobe when the chip is really
+# there. 1286:2059 is the IW620 on the bus.
+set -u
+found=0
+if command -v lspci >/dev/null 2>&1; then
+    lspci -nn 2>/dev/null | grep -qi '1286:2059' && found=1
+fi
+if [ "$found" = 0 ] && command -v lsusb >/dev/null 2>&1; then
+    lsusb 2>/dev/null | grep -qi '1286:2059' && found=1
+fi
+if [ "$found" = 0 ]; then
+    # No IW620 here (PS5 Pro: MediaTek MT7925, in-tree mt7925e). Do nothing.
+    exit 0
+fi
+exec modprobe moal
+HELPER
+chmod 0755 /out/staging/usr/local/sbin/ps5-load-iw620
+
+cat > /out/staging/etc/systemd/system/ps5-load-iw620.service <<'UNIT'
+[Unit]
+Description=Load the NXP IW620 Wi-Fi driver if the chip is present
+After=systemd-modules-load.service
+ConditionPathExists=/usr/local/sbin/ps5-load-iw620
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ps5-load-iw620
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+mkdir -p /out/staging/etc/systemd/system/multi-user.target.wants
+ln -sf ../ps5-load-iw620.service \
+    /out/staging/etc/systemd/system/multi-user.target.wants/ps5-load-iw620.service
+fi
+
+# Rebuild module index so modprobe works without depmod -a post-install.
 depmod -b /out/staging "$KVER"
 
 # ---- PS5 runtime helpers packaged with the kernel ----
@@ -121,8 +218,14 @@ cat > /out/staging/etc/systemd/system/ps5-stage-firmware.service <<'UNIT'
 [Unit]
 DefaultDependencies=no
 Description=Stage PS5 NXP IW620 wifi firmware from EFI partition
+# WantedBy=sysinit.target plus Before=systemd-modules-load.service closes an
+# ordering cycle (sysinit -> modules-load -> this unit -> sysinit), so systemd
+# drops the unit from the transaction and the NXP blob is never staged.
+# DefaultDependencies=no removes the implicit After/Before on sysinit/basic;
+# network-pre.target is enough ordering for the WLAN driver.
+DefaultDependencies=no
 After=local-fs.target
-Before=systemd-modules-load.service network-pre.target
+Before=network-pre.target
 
 [Service]
 Type=oneshot

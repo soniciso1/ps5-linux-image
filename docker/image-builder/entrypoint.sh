@@ -54,11 +54,18 @@ LABEL=$ROOT_LABEL / ext4 defaults 0 1
 LABEL=$EFI_LABEL /boot/efi vfat defaults 0 1
 EOF
     cp /repo/distros/${DISTRO}/nm-dns.conf       "$STAGING/" 2>/dev/null || true
+    # Static default hostname; first-boot-setup lets the user change it.
+    echo "ps5-linux" > "$STAGING/hostname"
 
     case "$DISTRO" in
         ubuntu*)
             cp /repo/distros/${DISTRO}/grow-rootfs       "$STAGING/"
             cp /repo/distros/${DISTRO}/grow-rootfs.service "$STAGING/"
+            cp /repo/distros/${DISTRO}/first-boot-setup  "$STAGING/"
+            cp /repo/distros/${DISTRO}/ps5-gpu-fw        "$STAGING/"
+            cp /repo/distros/${DISTRO}/ps5-bt-sync       "$STAGING/"
+            cp /repo/distros/${DISTRO}/ps5-bt-sync.conf  "$STAGING/"
+            cp /repo/distros/${DISTRO}/ps5-bt-sync.service "$STAGING/"
             cp /kernel-debs/*.deb                          "$STAGING/debs/"
             ;;
         proxmox)
