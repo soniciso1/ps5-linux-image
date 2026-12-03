@@ -118,6 +118,15 @@ files:
   generator: copy
   source: /tmp/build-staging/ps5-bt-sync.service
 
+# The GPU firmware hook is installed into the initramfs by a post-files
+# action, which runs inside the chroot. It cannot read /tmp/build-staging
+# from there, so carry the script in as a regular file and install it from
+# the image itself.
+- path: /usr/local/libexec/ps5-gpu-fw
+  generator: copy
+  source: /tmp/build-staging/ps5-gpu-fw
+  mode: "0755"
+
 - path: /opt/debs/
   generator: copy
   source: /tmp/build-staging/debs
@@ -213,8 +222,9 @@ actions:
     # instead of 60). init-bottom runs after the root is mounted and before
     # switch_root, which is exactly where this belongs.
     mkdir -p /etc/initramfs-tools/scripts/init-bottom
-    install -m 0755 /tmp/build-staging/ps5-gpu-fw \
+    install -m 0755 /usr/local/libexec/ps5-gpu-fw \
         /etc/initramfs-tools/scripts/init-bottom/ps5-gpu-fw
+    rm -f /usr/local/libexec/ps5-gpu-fw
 
     dpkg -i /opt/debs/*.deb
     rm -rf /opt/debs
